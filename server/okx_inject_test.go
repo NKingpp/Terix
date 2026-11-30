@@ -31,6 +31,10 @@ import (
 // TestInjectOkxCredentialFromDB 注入的必须是凭证表里的那把 key。
 func TestInjectOkxCredentialFromDB(t *testing.T) {
 	s, _, _ := newAuthServer(t)
+	// 这些用例只验「选哪条 / demo 标志是否跟随」，不该真去探测 OKX。
+	// 假 key 必然探测失败，会把注入结果变成 nil —— 那是探测逻辑的事，
+	// 由 okx_credential_pick_test.go 单独覆盖。
+	s.okxProbeFn = func(okxCandidate) (bool, string) { return true, "" }
 
 	// 清理历史 okx/trade 凭证（其他测试可能留了）
 	t.Cleanup(func() {
@@ -78,6 +82,10 @@ func TestInjectOkxCredentialFromDB(t *testing.T) {
 // 取错记录等于又回到「验 A 用 B」。
 func TestInjectOkxCredentialSkipsDisabled(t *testing.T) {
 	s, _, _ := newAuthServer(t)
+	// 这些用例只验「选哪条 / demo 标志是否跟随」，不该真去探测 OKX。
+	// 假 key 必然探测失败，会把注入结果变成 nil —— 那是探测逻辑的事，
+	// 由 okx_credential_pick_test.go 单独覆盖。
+	s.okxProbeFn = func(okxCandidate) (bool, string) { return true, "" }
 	t.Cleanup(func() {
 		_, _ = s.m.pg.Exec(`DELETE FROM market_credentials WHERE provider='okx' AND (account_label='inject' OR account_label LIKE 'demo-%')`)
 	})
@@ -104,6 +112,10 @@ func TestInjectOkxCredentialSkipsDisabled(t *testing.T) {
 // 表里空着不该让 CLI 直接不可用。
 func TestInjectOkxCredentialNoRowsKeepsNil(t *testing.T) {
 	s, _, _ := newAuthServer(t)
+	// 这些用例只验「选哪条 / demo 标志是否跟随」，不该真去探测 OKX。
+	// 假 key 必然探测失败，会把注入结果变成 nil —— 那是探测逻辑的事，
+	// 由 okx_credential_pick_test.go 单独覆盖。
+	s.okxProbeFn = func(okxCandidate) (bool, string) { return true, "" }
 	t.Cleanup(func() {
 		_, _ = s.m.pg.Exec(`DELETE FROM market_credentials WHERE provider='okx' AND (account_label='inject' OR account_label LIKE 'demo-%')`)
 	})
@@ -122,6 +134,10 @@ func TestInjectOkxCredentialNoRowsKeepsNil(t *testing.T) {
 // 文案指向「key 与环境不符」，但用户会误以为 key 本身错了。
 func TestOkxCredentialDemoFollowsExtra(t *testing.T) {
 	s, _, _ := newAuthServer(t)
+	// 这些用例只验「选哪条 / demo 标志是否跟随」，不该真去探测 OKX。
+	// 假 key 必然探测失败，会把注入结果变成 nil —— 那是探测逻辑的事，
+	// 由 okx_credential_pick_test.go 单独覆盖。
+	s.okxProbeFn = func(okxCandidate) (bool, string) { return true, "" }
 	t.Cleanup(func() {
 		_, _ = s.m.pg.Exec(`DELETE FROM market_credentials WHERE provider='okx' AND (account_label='inject' OR account_label LIKE 'demo-%')`)
 	})

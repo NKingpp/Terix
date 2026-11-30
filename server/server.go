@@ -44,6 +44,12 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
+	// okxProbeFn 覆盖 OKX 凭证可用性探测。**仅测试使用** ——
+	// 生产为 nil，走 OkxClient.VerifyCredential（CLI 真实请求）。
+	// 存在的理由：注入逻辑（选哪条凭证）必须能在没有网络/真 key 的
+	// 环境里被测到，否则只能靠线上事故发现。
+	okxProbeFn func(okxCandidate) (bool, string)
+
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 
@@ -3983,6 +3989,19 @@ func (s *Server) SetMarketClients(market, crypto agent.MarketClient, flow agent.
 //
 // 清空后 CLI 回退到 ~/.okx/config.toml，这仍是「降级而不是失败」：
 // 开发机上可能就是用 config.toml 配的。
+//
+// # 为什么要逐条探测可用性（2026-11-30 改）
+//
+// 旧实现只取「最后启用的一条」就 return。问题是「启用」只是用户在页面上
+// 打的勾，不代表 key 现在还能用。实测踩到：唯一启用的那条 8a91***27b1
+// 在 OKX 侧已失效，而两条能用的都在页面上处于禁用状态 —— 系统启动后
+// 必然全链路 50101，而页面上看不出任何异常。
+//
+// 现在的做法：按倒序逐条试（新的优先，符合「配新 key 覆盖旧的」直觉），
+// 每条用 REST 打一次余额查询；第一条通的就用它，都不通才清空并告警。
+//
+// 探测失败必须区分「key 无效」与「网络不通」：网络故障时不该把可用 key
+// 判死 —— 那会让一次临时的网络抖动导致启动时没有任何 key 可用。
 func (s *Server) injectOkxCredential(cl *agent.OkxClient) {
 	if cl == nil || s.m == nil || s.m.pg == nil {
 		return
@@ -3991,38 +4010,136 @@ func (s *Server) injectOkxCredential(cl *agent.OkxClient) {
 	if err != nil {
 		return
 	}
-	// 取**最后启用的一条**（ListMarketCredentials 按 id 升序）。
-	//
-	// 为什么要倒序而不是取第一条：用户配新 key 时通常是「新建一条、禁用旧的」，
-	// 取第一条会命中那个已被禁用的旧记录 —— 又回到「验 A 用 B」。
-	// 倒序 + enabled 过滤 = 取最新启用的一条，符合直觉。
+
+	var cands []okxCandidate
+
+	// 倒序：ListMarketCredentials 按 id 升序，最后一条是最新创建的。
 	for i := len(list) - 1; i >= 0; i-- {
 		c := list[i]
 		if c.Provider != "okx" || c.Kind != "trade" || !c.Enabled {
 			continue
 		}
 		key, secret, pass, extra, kErr := s.m.pg.GetMarketCredentialSecrets(c.ID)
-		if kErr != nil {
+		if kErr != nil || strings.TrimSpace(key) == "" {
+			log.Printf("[okx] 凭证读取失败，跳过 id=%d hint=%s err=%v", c.ID, c.APIKeyHint, kErr)
 			continue
 		}
-		if strings.TrimSpace(key) == "" {
-			continue
-		}
-		cl.SetCredential(&agent.OkxCredential{
-			APIKey:     strings.TrimSpace(key),
-			SecretKey:  strings.TrimSpace(secret),
-			Passphrase: strings.TrimSpace(pass),
-			// demo 必须与 key 的环境一致。错配时 OKX 报 50101，
-			// 文案像是「key 无效」而实际是环境错了（见 OkxCredential.Demo 注释）。
-			Demo: strings.EqualFold(strings.TrimSpace(extra["demo"]), "true"),
+		demo := strings.EqualFold(strings.TrimSpace(extra["demo"]), "true")
+		cands = append(cands, okxCandidate{
+			ID:   c.ID,
+			Hint: c.APIKeyHint,
+			Demo: demo,
+			Cred: &agent.OkxCredential{
+				APIKey:     strings.TrimSpace(key),
+				SecretKey:  strings.TrimSpace(secret),
+				Passphrase: strings.TrimSpace(pass),
+				// demo 必须与 key 的环境一致。错配时 OKX 报 50101，
+				// 文案像是「key 无效」而实际是环境错了（见 OkxCredential.Demo 注释）。
+				Demo: demo,
+			},
 		})
-		log.Printf("[okx] 已从凭证表注入 CLI 凭证（demo=%v, key=%s）",
-			strings.EqualFold(strings.TrimSpace(extra["demo"]), "true"),
-			c.APIKeyHint) // 只打 hint，绝不打 key 本体
+	}
+
+	if len(cands) == 0 {
+		// 一条启用的都没有 —— 显式清空，见函数头注释。
+		cl.SetCredential(nil)
 		return
 	}
-	// 一条可用都没有 —— 显式清空，见函数头注释。
-	cl.SetCredential(nil)
+
+	// 逐条探测。ctx 给整轮一个上限：N 条 key × 15s 不该把启动拖到分钟级。
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	// 探测必须走 CLI，不能用 Go 的 net/http 直连。
+	//
+	// 实测（2026-11-30，同一容器）：CLI 能连通 OKX，Go 直连是 TLS 超时。
+	// 探测要回答的是「这条 key 在这台机器上能不能真的下单」，
+	// 就必须用它运行时相同的那条路径（OkxClient.VerifyCredential 走 CLI）。
+	probe := s.okxProbeFn
+	if probe == nil {
+		probe = func(c okxCandidate) (bool, string) {
+			return cl.VerifyCredential(ctx, c.Cred)
+		}
+	}
+
+	picked, note := pickOkxCredential(cands, probe)
+	if note != "" {
+		log.Printf("%s", note)
+	}
+	if picked == nil {
+		log.Printf("[okx] 警告：%d 条启用凭证全部探测失败，已清空 CLI 凭证（回退 config.toml）", len(cands))
+		cl.SetCredential(nil)
+		return
+	}
+	cl.SetCredential(picked.Cred)
+}
+
+// okxCandidate 是一条待选的 OKX 交易凭据。
+type okxCandidate struct {
+	ID   int64
+	Hint string
+	Demo bool
+	Cred *agent.OkxCredential
+}
+
+// pickOkxCredential 按顺序探测候选凭证，返回第一条可用的。
+//
+// # 为什么需要「探测」而不是只看 enabled 标志
+//
+// 2026-11-30 实测：唯一启用的那条在 OKX 侧已失效，两条能用的都处于禁用状态。
+// 只看 enabled 会让系统启动后必然 50101，而页面上看不出任何异常。
+//
+// # 网络故障与 key 无效必须区别对待
+//
+// 网络不通时把 key 判死，会让一次临时抖动导致启动后没有任何 key 可用。
+// 所以：
+//   - 探测通过        → 立即采用
+//   - key 类失败      → 跳过（安全：这把确实不能用）
+//   - 网络类失败      → 记下第一条作为兜底，继续试后面的
+//   - 全部失败且有过网络故障 → 沿用那把「网络不通」的，等网络恢复
+//   - 全部失败且都是 key 类错误 → 返回 nil（清空，别用确定无效的 key）
+//
+// probe 作为参数传入，是为了让测试不依赖真实网络/凭证。
+func pickOkxCredential(cands []okxCandidate, probe func(okxCandidate) (bool, string)) (*okxCandidate, string) {
+	var netFail *okxCandidate
+
+	for i := range cands {
+		c := &cands[i]
+		ok, why := probe(*c)
+		if ok {
+			msg := fmt.Sprintf("[okx] 已注入 CLI 凭证（demo=%v, key=%s, id=%d, 探测通过）",
+				c.Demo, c.Hint, c.ID)
+			if i > 0 {
+				msg += fmt.Sprintf("；前 %d 条启用凭证探测失败已跳过", i)
+			}
+			return c, msg
+		}
+		// 网络类失败不判死。
+		if isOkxNetworkFailure(why) {
+			if netFail == nil {
+				netFail = c
+			}
+			log.Printf("[okx] 凭证探测遇网络故障（不判死）id=%d hint=%s why=%s", c.ID, c.Hint, why)
+			continue
+		}
+		log.Printf("[okx] 凭证探测失败，尝试下一条 id=%d hint=%s demo=%v why=%s",
+			c.ID, c.Hint, c.Demo, why)
+	}
+
+	if netFail != nil {
+		return netFail, fmt.Sprintf(
+			"[okx] 所有启用凭证均未能验证（网络故障），沿用 id=%d hint=%s，网络恢复后可用",
+			netFail.ID, netFail.Hint)
+	}
+	return nil, ""
+}
+
+// isOkxNetworkFailure 判断探测失败是不是网络问题（而非 key 问题）。
+//
+// 实现在 agent 包里 —— 那里最清楚 CLI 的错误文本长什么样，
+// 放在 server 侧另抄一份迟早会不同步。
+func isOkxNetworkFailure(why string) bool {
+	return agent.IsNetworkFailure(why)
 }
 
 // loadMXAPIKey 取妙想的 API Key：凭证表优先，环境变量兜底。

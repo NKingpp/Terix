@@ -110,6 +110,8 @@ func TestMXClientConcurrentSet(t *testing.T) {
 // 排查时会以为 key 填错了，而不是「本地缓存还留着旧的」。
 func TestOkxCredentialClearedAfterDelete(t *testing.T) {
 	s, _, request := newAuthServer(t)
+	// 假 key 探测必失败；这里只验「保存/删除是否及时刷内存」，不验探测。
+	s.okxProbeFn = func(okxCandidate) (bool, string) { return true, "" }
 	const label = "hot-okx-del"
 	cleanup := func() {
 		_, _ = s.m.pg.Exec(`DELETE FROM market_credentials WHERE provider='okx' AND account_label=$1`, label)

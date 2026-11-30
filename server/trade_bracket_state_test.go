@@ -47,6 +47,8 @@ type fakeOkxTrader struct {
 	canceledIDs  []string
 	lastPrice    string
 	balanceErr   error
+	// leverErr 让 SetLeverage 失败，用于验证「杠杆设不上就不下单」。
+	leverErr error
 }
 
 func (f *fakeOkxTrader) GetPositions(context.Context, string) ([]okxrest.Position, error) {
@@ -108,7 +110,7 @@ func (f *fakeOkxTrader) AmendAlgoOCO(context.Context, string, string, string, st
 
 func (f *fakeOkxTrader) SetLeverage(context.Context, string, string, string) error {
 	f.calls = append(f.calls, "SetLeverage")
-	return nil
+	return f.leverErr
 }
 
 func (f *fakeOkxTrader) FetchAccountBalance(context.Context) (*okxrest.AccountBalance, error) {

@@ -142,13 +142,13 @@ func (t *ExecToolSet) ready() error {
 
 // execCtx 是一次工具调用解析出的执行上下文。
 type execCtx struct {
-	taskID  int64
-	task    *db.Task
-	acct    *db.ExecAccount
-	params  db.ExecAccountParams
-	inst    *db.Instrument
-	mode    db.ExecMode
-	client  okxTrader
+	taskID int64
+	task   *db.Task
+	acct   *db.ExecAccount
+	params db.ExecAccountParams
+	inst   *db.Instrument
+	mode   db.ExecMode
+	client okxTrader
 }
 
 // prepareExec 把工具入参解析成可直接下单的上下文。
@@ -387,11 +387,26 @@ func (t *ExecToolSet) openPosition() actool.CoreTool {
 			if lever == "" {
 				lever = ec.params.Lever
 			}
-			if lErr := ec.client.SetLeverage(cctx, ec.inst.Symbol, lever, ec.params.MgnMode); lErr != nil {
-				// 杠杆失败不阻断：可能是已有仓位不允许改。按旧杠杆下单
-				// 比完全不下单更接近用户意图。
-				slog.Warn("开仓：设置杠杆失败（继续下单）",
-					"inst", ec.inst.Symbol, "lever", lever, "err", lErr)
+			// 杠杆必须设成功才下单。
+			//
+			// # 为什么不能「失败也继续」（2026-11-30 改）
+			//
+			// 旧实现失败只 slog.Warn 然后照常下单，台账里仍写调用方想要的
+			// leverage。后果是账实不符：模型要求 10x，交易所因已有仓位拒绝
+			// 改成 10x，实际按 3x 下单，而台账记 10 —— 事后按台账算风险敞口
+			// 会低估 3 倍多。
+			//
+			// 「按旧杠杆下单比不下单更接近意图」这个理由不成立：杠杆是用户
+			// 显式指定的风险参数，擅自用别的值成交等于替用户做了他没做的决定。
+			// 拒绝并把交易所原文回给模型，它会自己决定要不要换参数重试。
+			if lever != "" {
+				if lErr := ec.client.SetLeverage(cctx, ec.inst.Symbol, lever, ec.params.MgnMode); lErr != nil {
+					slog.Warn("开仓：设置杠杆失败，拒绝下单",
+						"inst", ec.inst.Symbol, "lever", lever, "err", lErr)
+					return actool.Errorf(fmt.Sprintf(
+						"设置杠杆 %sx 失败，未下单（杠杆设置不成功时下单会让台账与实际不符）：%v",
+						lever, lErr)), nil
+				}
 			}
 
 			cid := newClOrdID("artexo", plan.Effect, ec.inst.Symbol)
@@ -507,7 +522,6 @@ func positionViewAfter(post *positionSnapshot, plan exec.EntryPlan, side string)
 	}
 	return map[string]any{"side": side, "qty": plan.PostNet, "avg_px": "", "estimated": true}
 }
-
 
 // ---------------------------------------------------------------------
 // close_position
@@ -636,7 +650,6 @@ func (t *ExecToolSet) closePosition() actool.CoreTool {
 		},
 	)
 }
-
 
 // ---------------------------------------------------------------------
 // set_leverage

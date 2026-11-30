@@ -291,6 +291,94 @@ func (c *OkxClient) Health(ctx context.Context) (bool, string, error) {
 // WaitWarmup CLI 无预热需求（每次调用是独立进程），直接返回。
 func (c *OkxClient) WaitWarmup(ctx context.Context, poll time.Duration) error { return nil }
 
+// VerifyCredential 用**指定凭证**打一次余额查询，判断它现在能不能用。
+//
+// # 为什么走 CLI 而不是 Go 的 net/http（2026-11-30）
+//
+// 同一个容器里，CLI 能连通 OKX（Node 的 fetch 走通了），而 Go 的
+// net/http 直连 www.okx.com 是 TLS handshake timeout。实测：
+//
+//	CLI --demo 余额查询        -> rc=0  totalEq=70648
+//	Go verifyOkxREST 直连      -> 连不上 OKX（TLS handshake timeout）
+//
+// 探测的目的本来就是「这条 key 在这台机器上能不能真的下单」，
+// 那就必须用它运行时相同的那条路径去测。用 Go 直连测出来的失败
+// 是网络环境差异，不是 key 的问题 —— 会导致所有 key 都被误判。
+func (c *OkxClient) VerifyCredential(ctx context.Context, cred *OkxCredential) (bool, string) {
+	if cred == nil || cred.APIKey == "" {
+		return false, "凭据为空"
+	}
+	if err := c.resolve(); err != nil {
+		return false, "okx CLI 不可用：" + err.Error()
+	}
+
+	args := buildArgs([]string{"account", "balance"}, cred)
+	cmd := exec.CommandContext(ctx, c.binPath, args...)
+	cmd.Env = append(os.Environ(),
+		"OKX_API_KEY="+cred.APIKey,
+		"OKX_SECRET_KEY="+cred.SecretKey,
+		"OKX_PASSPHRASE="+cred.Passphrase,
+	)
+	if cred.Demo {
+		cmd.Env = append(cmd.Env, "OKX_DEMO=1")
+	} else {
+		cmd.Env = append(cmd.Env, "OKX_DEMO=0")
+	}
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err == nil {
+		// CLI 成功时 stdout 是 JSON；这里不解析内容，能跑通就说明 key 可用。
+		if strings.Contains(string(out), "totalEq") || strings.TrimSpace(string(out)) != "" {
+			return true, ""
+		}
+		return false, "CLI 返回空响应"
+	}
+
+	msg := strings.TrimSpace(stderr.String())
+	if msg == "" {
+		msg = err.Error()
+	}
+	// 剥掉版本升级提示这类噪音，只留真正的错误。
+	var keep []string
+	for _, line := range strings.Split(msg, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || strings.Contains(l, "Update available") || strings.Contains(l, "npm install -g") {
+			continue
+		}
+		keep = append(keep, l)
+	}
+	if len(keep) == 0 {
+		keep = []string{err.Error()}
+	}
+	return false, strings.Join(keep, " ")
+}
+
+// IsNetworkFailure 判断 VerifyCredential 的失败原因是不是网络问题
+// （而不是 key 本身的问题）。
+//
+// 判据是错误文本特征 —— OKX 的业务错误码（50101/50105/50111…）都好认，
+// 其余没有错误码的基本都是连不上。宁可把未知错误当网络问题（不判死），
+// 也不要因为一次网络抖动把可用的 key 全清空。
+func IsNetworkFailure(why string) bool {
+	if strings.Contains(why, "Code: 50") || strings.Contains(why, "Code: 51") {
+		return false // 有 OKX 业务码 → key/参数问题
+	}
+	for _, s := range []string{
+		"timeout", "Timeout", "TIMEOUT",
+		"ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN",
+		"network", "Network", "socket", "Socket",
+		"TLS", "handshake", "certificate",
+		"不可用", "连不上", "fetch failed",
+	} {
+		if strings.Contains(why, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // instIDForMarket 把用户给的 symbol 规范成 OKX 的 instId。
 //
 // 约定：
