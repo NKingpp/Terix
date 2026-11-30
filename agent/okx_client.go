@@ -171,6 +171,55 @@ func (c *OkxClient) resolve() error {
 
 func (c *OkxClient) Timeout() time.Duration { return c.timeout }
 
+// buildArgs 组装传给 CLI 的参数：用户参数 + 环境标志 + --json。
+//
+// 抽成纯函数是为了能被测试直接断言 —— 环境标志漏传过一次
+// （实盘 key 被当成模拟盘，OKX 返回 50101），那是只有线上才会暴露的 bug。
+func buildArgs(args []string, cred *OkxCredential) []string {
+	full := append([]string{}, args...)
+
+	// 环境（实盘/模拟盘）必须用 **--live / --demo 参数**强制，不能只靠环境变量。
+	//
+	// # 为什么（2026-11-30 线上 50101）
+	//
+	// CLI 的 resolveDemo 是：
+	//   if (cli.live === true) return false;
+	//   if (cli.demo === true) return true;
+	//   return process.env.OKX_DEMO === "1"
+	//       || process.env.OKX_DEMO === "true"
+	//       || (toml.demo ?? false);
+	//
+	// 旧实现实盘时设 `OKX_DEMO=`（空串），注释写的是「空串让 CLI 视为未设置」——
+	// **这个假设是错的**：空串既不等于 "1" 也不等于 "true"，`||` 继续求值，
+	// 最终落到 config.toml 的 profile.demo。容器里 /root/.okx/config.toml 有
+	// `default_profile = "okxdemo"` + `demo = true`，于是实盘 key 被当成模拟盘用，
+	// OKX 返回 50101「APIKey does not match current environment」。
+	//
+	// --live 是全局选项（GLOBAL_OPTIONS），`cli.live === true` 直接返回 false，
+	// 优先级高于 profile。--demo 同理。两者互斥，只传一个。
+	if cred != nil && cred.APIKey != "" && !isVersionProbe(args) {
+		if cred.Demo {
+			full = append(full, "--demo")
+		} else {
+			full = append(full, "--live")
+		}
+	}
+	return append(full, "--json")
+}
+
+// isVersionProbe 判断是不是 `--version` 这类不碰交易所的调用。
+//
+// 它不该带 --live/--demo：CLI 的 --version 与交易模式无关，
+// 多传一个参数只会平白多一种被拒绝的可能。
+func isVersionProbe(args []string) bool {
+	for _, a := range args {
+		if a == "--version" || a == "-v" || a == "version" {
+			return true
+		}
+	}
+	return false
+}
+
 // run 执行一条 okx 命令并返回 stdout。
 //
 // 参数顺序约定：模块、动作、位置参数，然后**选项**，`--json` 放最后。
@@ -179,11 +228,11 @@ func (c *OkxClient) run(ctx context.Context, args ...string) ([]byte, error) {
 	if err := c.resolve(); err != nil {
 		return nil, err
 	}
-	full := append([]string{}, args...)
-	full = append(full, "--json")
+	cred := c.getCredential()
+	full := buildArgs(args, cred)
 
 	cmd := exec.CommandContext(ctx, c.binPath, full...)
-	// 注入凭证：环境变量优先级高于 ~/.okx/config.toml，
+	// 注入凭证：环境变量优先级高于 ~/.okx/config.toml 里的 api_key，
 	// 所以凭证页填的 key 会覆盖 CLI 自己那份（见 OkxClient.cred 的注释）。
 	//
 	// # 为什么用 append 而不是 cmd.Env = map
@@ -191,18 +240,18 @@ func (c *OkxClient) run(ctx context.Context, args ...string) ([]byte, error) {
 	// exec.Cmd.Env 是「完整环境」，设了它就必须自己带上 PATH 等所有变量 ——
 	// 漏掉 PATH 会让 CLI 找不到 okx-auth 等配套二进制。
 	// os.Environ() 复制当前环境再追加，是唯一不会误伤的做法。
-	if cred := c.getCredential(); cred != nil && cred.APIKey != "" {
+	if cred != nil && cred.APIKey != "" {
 		cmd.Env = append(os.Environ(),
 			"OKX_API_KEY="+cred.APIKey,
 			"OKX_SECRET_KEY="+cred.SecretKey,
 			"OKX_PASSPHRASE="+cred.Passphrase,
 		)
+		// 环境变量也要对齐，避免父进程残留的 OKX_DEMO 造成干扰。
+		// 但**不能**依赖它 —— 真正的环境由上面的 --live/--demo 决定。
 		if cred.Demo {
 			cmd.Env = append(cmd.Env, "OKX_DEMO=1")
 		} else {
-			// 显式清空：父进程若恰好有 OKX_DEMO=1（比如我们自己 export 过），
-			// 不覆盖会让实盘 key 打到模拟盘。空串让 CLI 视为未设置。
-			cmd.Env = append(cmd.Env, "OKX_DEMO=")
+			cmd.Env = append(cmd.Env, "OKX_DEMO=0")
 		}
 	}
 	var stderr bytes.Buffer
