@@ -4,6 +4,6 @@
   "private": true,
   "description": "Project-local OKX trade CLI runtime (pinned to the version ARTEX was tested against)",
   "dependencies": {
-    "@okx_ai/okx-trade-cli": "1.4.8"
+    "@okx_ai/okx-trade-cli": "1.5.2"
   }
 }
