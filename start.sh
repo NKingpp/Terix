@@ -25,6 +25,36 @@ cd "$(dirname "$0")" || exit 1
 PATH="$PWD/bin:$PATH"
 export PATH
 
+# ── 屏蔽 okx CLI 自己的配置文件 ─────────────────────────────────────
+#
+# # 为什么（2026-12-01 线上事故：账户口径冲突）
+#
+# OKX CLI 会读 ~/.okx/config.toml，那是一份**与凭证页完全无关**的独立配置。
+# 当 agent 直接跑 `okx account balance`（绕过 OkxClient 的注入）时，
+# CLI 会落到 config.toml 的 default_profile —— 线上那份正好是
+# `okxdemo` + `demo = true`，于是返回模拟盘余额（9337 USDT），
+# 而 get_account_balance 工具返回实盘余额（99.88 USDT）。
+# 同一笔交易的两条读数据路径给出两个账户，规划者据此算仓位必错。
+#
+# 就算没有这本配置，CLI 也可能在某次运行后自行生成一份。所以每次启动
+# 都清掉它：没有配置文件时，裸跑 CLI 只会得到
+# `okx-auth rejected the caller (unauthorized)` —— 明确报错，
+# 而不是静默用一个别的账户。
+#
+# 注意只删 config.toml 系（含备份/临时副本）：
+#   - oauth/config.toml 是 OAuth 站点配置（site = "global"），不能动
+#   - pilot-cache.json 是连通性缓存，删了仍然能通，但没必要重新探测
+OKX_CFG_DIR="${OKX_CFG_DIR:-$HOME/.okx}"
+if [ -d "$OKX_CFG_DIR" ]; then
+	for f in "$OKX_CFG_DIR/config.toml" "$OKX_CFG_DIR/config.toml.bak"; do
+		[ -e "$f" ] && rm -f "$f" && echo "[artex] 已删除 $f（避免 CLI 绕过凭证页用另一套账户）"
+	done
+	# i*.toml 是历史上手工留下的副本，同样会干扰
+	for f in "$OKX_CFG_DIR"/i[0-9]*_new.toml; do
+		[ -e "$f" ] && rm -f "$f" && echo "[artex] 已删除 $f"
+	done
+fi
+
 BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] 找不到可执行文件 $BIN" >&2; exit 1; }
 
