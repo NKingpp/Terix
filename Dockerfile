@@ -148,6 +148,39 @@ RUN pip install --no-cache-dir --timeout 90 --retries 10 \
       -i ${PIP_INDEX_URL} -r /app/akshare/requirements.txt
 COPY sidecars/akshare/server.py /app/akshare/server.py
 
+# ── browser-use（浏览器自动化 agent） ────────────────────────────────
+#
+# # 为什么放独立 venv 而不是全局 pip
+#
+# browser-use 1.0.9 把依赖 pin 得很死（pydantic==2.14.3、pillow==12.3.0、
+# pydantic-ai-slim==2.66.0 …）。全局装会和 akshare / pandas 生态抢同一个
+# site-packages —— 那是 sidecar 的数据源，坏了非加密标的全部不可用。
+# venv 隔离后：主环境不动，browser-use 自带一套。
+#
+# # 为什么不用 playwright install
+#
+# 镜像里已有 google-chrome-stable（158.x）。browser-use 检测到没有可接管的
+# Chrome（无 DISPLAY，远程调试开不了），会自己起一份随包的 Chromium ——
+# 实测 `new_tab("https://example.com")` 返回 200 且拿到页面尺寸，不需要
+# 额外下 400MB 的 playwright 浏览器。
+#
+# # 不需要 LLM key 也能做浏览器动作
+#
+# CLI 是「Python 代码走 stdin」的形态（不是子命令）：
+#   browser-use <<'PY'
+#   new_tab("https://example.com")
+#   print(page_info())
+#   PY
+# 纯浏览器动作（new_tab / click / js / screenshot）不需要任何 key。
+# 只有 Agent(...) 这类「让模型自己决策」的用法才要 provider key。
+#
+# 要换源同样用 --build-arg PIP_INDEX_URL=...
+RUN python3 -m venv /opt/browser-use \
+    && /opt/browser-use/bin/pip install --no-cache-dir --timeout 120 --retries 10 \
+         -i ${PIP_INDEX_URL} browser-use==1.0.9 \
+    && /opt/browser-use/bin/python -c "import browser_use; print('browser-use', browser_use.__version__)" \
+    && ln -sf /opt/browser-use/bin/browser-use /usr/local/bin/browser-use
+
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
